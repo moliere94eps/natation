@@ -1,0 +1,456 @@
+
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Natation EPS</title>
+<meta name="theme-color" content="#0b6e99">
+<!-- Installation sur écran d'accueil (iOS) -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Natation EPS">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%230b6e99'/%3E%3Ctext x='50' y='65' font-size='55' text-anchor='middle'%3E%F0%9F%8F%8A%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%230b6e99'/%3E%3Ctext x='50' y='65' font-size='55' text-anchor='middle'%3E%F0%9F%8F%8A%3C/text%3E%3C/svg%3E">
+<link rel="manifest" id="pwa-manifest">
+<style>
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { overscroll-behavior-y:contain; }
+  input,select,textarea,button { font-size:16px; } /* évite le zoom auto iOS */
+  input[type=checkbox] { width:20px; height:20px; }
+  @media (max-width:600px){
+    table { font-size:.82em; }
+  }
+</style>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script><script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script></head>
+<body style="margin:0;padding:0;background:transparent">
+<div id="root"></div>
+<script>
+// --- Manifest PWA généré dynamiquement (fichier unique, pas de dépendance externe) ---
+(function(){
+  const manifest = {
+    name: "Natation EPS - Gestion du cycle natation",
+    short_name: "Natation EPS",
+    start_url: ".",
+    display: "standalone",
+    background_color: "#f5f7fa",
+    theme_color: "#0b6e99",
+    icons: [{
+      src: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%230b6e99'/%3E%3Ctext x='50' y='65' font-size='55' text-anchor='middle'%3E%F0%9F%8F%8A%3C/text%3E%3C/svg%3E",
+      sizes: "100x100",
+      type: "image/svg+xml"
+    }]
+  };
+  const blob = new Blob([JSON.stringify(manifest)], {type:"application/manifest+json"});
+  document.getElementById("pwa-manifest").href = URL.createObjectURL(blob);
+
+  // Service worker minimal (permet le mode "installé" sur Android/Chrome quand hébergé en HTTPS)
+  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
+    const swCode = "self.addEventListener('fetch',function(e){});";
+    const swBlob = new Blob([swCode], {type:"text/javascript"});
+    navigator.serviceWorker.register(URL.createObjectURL(swBlob)).catch(function(){});
+  }
+})();
+</script>
+<script>
+const { useState, useEffect } = React;
+
+const PROFESSEURS = [
+  { id:"p0", civilite:"Mme", nom:"THOUVENIN",  prenom:"Anaïs",    coul:"#8e44ad" },
+  { id:"p1", civilite:"Mme", nom:"ROUSSELET",  prenom:"Caroline", coul:"#16a085" },
+  { id:"p2", civilite:"Mme", nom:"FLORENTIN",  prenom:"Manon",    coul:"#e67e22" },
+  { id:"p3", civilite:"M.", nom:"BOUFFORT",   prenom:"Mathieu",  coul:"#2980b9" },
+];
+const ONGLETS = [{id:"eleves",label:"Élèves"},{id:"tests",label:"Tests SN"},{id:"appels",label:"Appels"},{id:"diplomes",label:"Diplômes"},{id:"stats",label:"Statistiques"},{id:"sauvegarde",label:"Sauvegarde"}];
+const STORAGE_KEY = "natation_eps_shared_v1";
+
+// Couche de stockage compatible partout : utilise window.storage (sync multi-appareils
+// quand l'appli tourne dans Claude.ai) et bascule automatiquement sur le stockage local
+// du téléphone/navigateur (localStorage) quand l'appli est installée en autonome.
+const modeStockage = (typeof window.storage !== "undefined") ? "cloud" : "local";
+const storageAPI = {
+  async get(key){
+    if(modeStockage==="cloud"){
+      try{ return await window.storage.get(key,true); }catch(e){}
+    }
+    try{ const v=localStorage.getItem(key); return v?{value:v}:null; }catch(e){ return null; }
+  },
+  async set(key,value){
+    if(modeStockage==="cloud"){
+      try{ return await window.storage.set(key,value,true); }catch(e){}
+    }
+    try{ localStorage.setItem(key,value); return {value}; }catch(e){ return null; }
+  }
+};
+
+const genererId = () => "id_" + Date.now() + "_" + Math.floor(Math.random()*1e6);
+const formatDateFr = iso => { if(!iso) return ""; const [a,m,j]=iso.split("-"); return `${j}/${m}/${a}`; };
+const profParId = id => PROFESSEURS.find(p=>p.id===id)||null;
+const structureAnneeVide = () => ({eleves:[],seances:[]});
+const donneeInitiales = () => ({anneeCourante:"2025/2026",annees:{"2025/2026":structureAnneeVide()}});
+
+function analyserCSV(texte) {
+  const sep = texte.includes(";")?";":","
+  let lignes = texte.split(/\r?\n/).filter(l=>l.trim()).map(l=>l.split(sep).map(c=>c.trim().replace(/^"|"$/g,"")));
+  const p=(lignes[0]||[]).map(c=>c.toLowerCase());
+  if(p.some(c=>["nom","prenom","prénom","classe","naissance"].includes(c))) lignes=lignes.slice(1);
+  return lignes.filter(l=>l.length>=2&&l.some(c=>c));
+}
+
+function genererHtmlAttestation(eleve,dateStr,annee) {
+  const prof=profParId(eleve.professeurId);
+  const par=prof?`${prof.civilite} ${prof.nom} ${prof.prenom}`:"________________________";
+  const nomProf=prof?`${prof.civilite} ${prof.nom} ${prof.prenom}`:"Nom du professeur";
+  return `<div style="font-family:'Times New Roman',serif;width:210mm;min-height:297mm;padding:20mm 18mm 15mm;box-sizing:border-box;page-break-after:always;color:#000;background:#fff;">
+<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:22mm;">
+  <div style="display:flex;gap:8px;"><div style="display:flex;flex-direction:column;"><div style="width:11px;height:14px;background:#002395;"></div><div style="width:11px;height:14px;background:#fff;border:1px solid #ccc;"></div><div style="width:11px;height:14px;background:#ED2939;"></div></div>
+  <div style="font-family:Arial,sans-serif;font-size:7.5pt;font-weight:bold;line-height:1.35;">MINISTÈRE<br>DE L'ÉDUCATION<br>NATIONALE,<br>DE LA JEUNESSE<br>ET DES SPORTS<br><span style="font-size:6pt;font-weight:normal;color:#555;font-style:italic;">Liberté<br>Égalité<br>Fraternité</span></div></div>
+  <div style="font-size:14pt;font-weight:bold;font-style:italic;">${annee}</div>
+</div>
+<div style="text-align:center;margin-bottom:6mm;"><h1 style="font-size:18pt;font-weight:bold;margin:0 0 2mm;font-family:Arial,sans-serif;">ATTESTATION « SAVOIR-NAGER »<br>EN SÉCURITÉ</h1>
+<p style="font-size:9pt;font-style:italic;margin:0;">définie par l'arrêté du 28 février 2022 relatif à l'attestation du « savoir nager » en sécurité</p></div>
+<div style="margin-top:12mm;font-family:Arial,sans-serif;font-size:10pt;line-height:1.6;">
+  <div style="margin-bottom:10mm;">L'attestation du « savoir-nager » en sécurité est délivrée par : <strong>${par}</strong>, à</div>
+  <div style="display:flex;gap:25mm;margin:5mm 0;"><div>Nom : <strong>${eleve.nom||"________________________"}</strong></div><div>Prénom : <strong>${eleve.prenom||"________________________"}</strong></div></div>
+  <div style="margin:5mm 0;">Date de naissance : <strong>${eleve.dateNaissance||".... /.... /......"}</strong></div>
+  <div style="margin:5mm 0;">&nbsp;Collège MOLIERE – CHENNEVIERES-SUR-MARNE</div>
+  <div style="margin:5mm 0;">Académie : CRETEIL</div>
+  <div style="margin:5mm 0;">Fait à CHENNEVIERES-SUR-MARNE, le ${dateStr||"...../...../......."}</div>
+</div>
+<div style="display:flex;justify-content:space-between;margin-top:20mm;font-size:9pt;">
+  <div>Cachet de l'établissement et<br>signature du chef<br>d'établissement</div>
+  <div style="text-align:right;"><div style="margin-bottom:4mm;">Professeur</div><div style="font-style:italic;font-size:11pt;">${nomProf}</div></div>
+</div></div>`;
+}
+
+function imprimerAttestations(liste,dateStr,annee) {
+  const contenu=liste.map(e=>genererHtmlAttestation(e,dateStr,annee)).join("");
+  const w=window.open("","_blank");
+  w.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Attestations</title><style>@media print{body{margin:0}}body{margin:0;background:#fff}</style></head><body>${contenu}<script>window.onload=function(){window.print()}<\/script></body></html>`);
+  w.document.close();
+}
+
+const BLEU="#0b6e99",VERT="#2e8b57",ROUGE="#c0392b";
+const S={
+  header:{background:BLEU,color:"white",padding:"11px 16px",display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:"8px",fontFamily:"'Segoe UI',Arial,sans-serif"},
+  nav:{display:"flex",background:"white",borderBottom:"2px solid #d7dee3",overflowX:"auto",fontFamily:"'Segoe UI',Arial,sans-serif"},
+  navBtn:(a)=>({cursor:"pointer",background:"none",border:"none",borderBottom:a?"3px solid "+BLEU:"3px solid transparent",color:a?BLEU:"#555",fontWeight:a?"600":"normal",padding:"13px 14px",fontSize:"0.87em",whiteSpace:"nowrap",fontFamily:"inherit",minHeight:"44px"}),
+  main:{maxWidth:"1060px",margin:"16px auto",padding:"0 12px 50px",fontFamily:"'Segoe UI',Arial,sans-serif"},
+  carte:{background:"white",border:"1px solid #d7dee3",borderRadius:"8px",padding:"15px",marginBottom:"15px"},
+  carteH2:{marginTop:0,fontSize:"1.02em",color:BLEU,borderBottom:"1px solid #d7dee3",paddingBottom:"7px"},
+  table:{borderCollapse:"collapse",width:"100%",marginTop:"7px",fontSize:"0.85em"},
+  th:{border:"1px solid #d7dee3",padding:"5px 7px",background:"#e8f4f9",color:"#04445f",textAlign:"left",whiteSpace:"nowrap"},
+  td:{border:"1px solid #d7dee3",padding:"5px 7px",verticalAlign:"middle"},
+  btn:(v)=>{const bg={primaire:BLEU,secondaire:"#7f8c8d",danger:ROUGE,succes:VERT}[v||"primaire"]||BLEU;return{cursor:"pointer",background:bg,color:"white",border:"none",padding:"9px 14px",borderRadius:"6px",fontSize:"0.9em",fontFamily:"inherit",whiteSpace:"nowrap",minHeight:"38px"};},
+  input:{padding:"8px 9px",borderRadius:"6px",border:"1px solid #d7dee3",fontSize:"0.9em",fontFamily:"inherit",minHeight:"38px"},
+  badge:(c)=>({display:"inline-block",padding:"2px 7px",borderRadius:"9px",fontSize:"0.76em",color:"white",background:c,marginRight:"3px"}),
+  vide:{color:"#888",fontStyle:"italic",padding:"8px 0",fontSize:"0.88em"},
+  row:{display:"flex",gap:"7px",flexWrap:"wrap",margin:"7px 0",alignItems:"center"},
+  info:{background:"#fff8e1",border:"1px solid #f1c40f",padding:"8px 12px",borderRadius:"6px",fontSize:"0.85em",marginBottom:"9px"},
+  btnProf:(p,actif)=>({cursor:"pointer",display:"inline-block",padding:"3px 8px",borderRadius:"10px",fontSize:"0.75em",margin:"2px",border:`2px solid ${p.coul}`,background:actif?p.coul:"#eee",color:actif?"white":"#333",fontFamily:"inherit"}),
+};
+
+function App() {
+  const [donnees,setDonnees]=useState(null);
+  const [loading,setLoading]=useState(true);
+  const [onglet,setOnglet]=useState("eleves");
+  const [syncMsg,setSyncMsg]=useState("");
+  const [apercuCsv,setApercuCsv]=useState([]);
+  const [seanceId,setSeanceId]=useState(null);
+  const [dateSeance,setDateSeance]=useState("");
+  const [dateAtt,setDateAtt]=useState("");
+  const [recherche,setRecherche]=useState("");
+
+  useEffect(()=>{
+    (async()=>{
+      try{
+        const r=await storageAPI.get(STORAGE_KEY);
+        if(r?.value){
+          const d=JSON.parse(r.value);
+          Object.values(d.annees||{}).forEach(an=>(an.eleves||[]).forEach(e=>{
+            if(!e.dateNaissance)e.dateNaissance="";if(!e.professeurId)e.professeurId="";if(!e.diplomes)e.diplomes=[];
+          }));
+          setDonnees(d);
+        }else{setDonnees(donneeInitiales());}
+      }catch{setDonnees(donneeInitiales());}
+      setLoading(false);
+    })();
+  },[]);
+
+  useEffect(()=>{
+    if(!donnees||loading)return;
+    let annule=false;
+    (async()=>{
+      try{
+        await storageAPI.set(STORAGE_KEY,JSON.stringify(donnees));
+        if(!annule)setSyncMsg("✅ Synchronisé "+new Date().toLocaleTimeString("fr-FR"));
+      }catch{if(!annule)setSyncMsg("⚠️ Erreur de synchronisation");}
+    })();
+    return()=>{annule=true;};
+  },[donnees,loading]);
+
+  if(loading)return React.createElement("div",{style:{display:"flex",alignItems:"center",justifyContent:"center",height:"70vh",color:BLEU,fontFamily:"Arial"}},
+    React.createElement("div",{style:{textAlign:"center"}},
+      React.createElement("div",{style:{fontSize:"2.5em"}},"🏊"),
+      React.createElement("div",{style:{marginTop:"10px"}},"Chargement des données partagées…")));
+
+  const upd=fn=>setDonnees(prev=>{const c=JSON.parse(JSON.stringify(prev));fn(c);return c;});
+  const an=()=>donnees.annees[donnees.anneeCourante]||structureAnneeVide();
+  const elevesAn=()=>[...(an().eleves||[])];
+  const seancesAn=()=>[...(an().seances||[])];
+  const enCycle=()=>elevesAn().filter(e=>!e.valideDirect).sort((a,b)=>a.nom.localeCompare(b.nom));
+
+  const nouvelleAnnee=()=>{const n=prompt("Nom de la nouvelle année scolaire (ex: 2026/2027) :");if(!n?.trim())return;upd(d=>{if(!d.annees[n.trim()])d.annees[n.trim()]=structureAnneeVide();d.anneeCourante=n.trim();});};
+  const changerAnnee=v=>upd(d=>{d.anneeCourante=v;});
+  const supprimerAnnee=()=>{if(Object.keys(donnees.annees).length<=1){alert("Impossible de supprimer la seule année.");return;}if(!confirm(`Supprimer « ${donnees.anneeCourante} » définitivement ?`))return;upd(d=>{delete d.annees[d.anneeCourante];d.anneeCourante=Object.keys(d.annees).sort().reverse()[0];});};
+  const supprimerEleve=id=>{if(!confirm("Supprimer définitivement cet élève ?"))return;upd(d=>{const a=d.annees[d.anneeCourante];a.eleves=a.eleves.filter(e=>e.id!==id);a.seances.forEach(s=>delete(s.presences||{})[id]);});};
+  const ajouterEleve=()=>{const nom=prompt("Nom :");if(nom===null)return;const prenom=prompt("Prénom :")||"";const classe=prompt("Classe :")||"";const dn=prompt("Date de naissance (JJ/MM/AAAA) :")||"";upd(d=>d.annees[d.anneeCourante].eleves.push({id:genererId(),nom:nom.trim(),prenom:prenom.trim(),classe:classe.trim(),dateNaissance:dn.trim(),valideDirect:false,professeurId:"",diplomes:[]}));};
+  const validerCsv=()=>{upd(d=>{const a=d.annees[d.anneeCourante];apercuCsv.forEach(e=>{if(!e.nom.trim()&&!e.prenom.trim())return;a.eleves.push({id:genererId(),nom:e.nom.trim(),prenom:e.prenom.trim(),classe:e.classe.trim(),dateNaissance:(e.dn||"").trim(),valideDirect:false,professeurId:"",diplomes:[]});});});setApercuCsv([]);};
+  const handleCsv=e=>{const f=e.target.files[0];if(!f)return;const lr=new FileReader();lr.onload=ev=>setApercuCsv(analyserCSV(ev.target.result).map(l=>({nom:l[0]||"",prenom:l[1]||"",classe:l[2]||"",dn:l[3]||""})));lr.readAsText(f,"UTF-8");};
+  const toggleValideDirect=(id,val)=>upd(d=>{const e=d.annees[d.anneeCourante].eleves.find(x=>x.id===id);if(e)e.valideDirect=val;});
+  const setProf=(eid,pid)=>upd(d=>{const e=d.annees[d.anneeCourante].eleves.find(x=>x.id===eid);if(e)e.professeurId=pid;});
+  const toggleDiplome=(eid,nom,coche)=>upd(d=>{const e=d.annees[d.anneeCourante].eleves.find(x=>x.id===eid);if(!e)return;if(coche){if(!e.diplomes.includes(nom))e.diplomes.push(nom);}else e.diplomes=e.diplomes.filter(x=>x!==nom);});
+  const creerSeance=()=>{if(!dateSeance){alert("Veuillez choisir une date.");return;}const existing=an().seances.find(s=>s.date===dateSeance);if(existing){setSeanceId(existing.id);return;}const nid=genererId();upd(d=>d.annees[d.anneeCourante].seances.push({id:nid,date:dateSeance,presences:{}}));setSeanceId(nid);};
+  const marquerPresence=(sid,eid,present)=>upd(d=>{const s=d.annees[d.anneeCourante].seances.find(x=>x.id===sid);if(s)s.presences[eid]=present;});
+  const supprimerSeance=sid=>{if(!confirm("Supprimer cette séance ?"))return;upd(d=>{d.annees[d.anneeCourante].seances=d.annees[d.anneeCourante].seances.filter(s=>s.id!==sid);});if(seanceId===sid)setSeanceId(null);};
+  const seanceOuverte=seanceId?an().seances.find(s=>s.id===seanceId):null;
+  const nbAbsences=eid=>seancesAn().reduce((n,s)=>n+(s.presences[eid]===false?1:0),0);
+  const exporterJSON=()=>{const blob=new Blob([JSON.stringify(donnees,null,2)],{type:"application/json"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`natation_eps_${new Date().toISOString().slice(0,10)}.json`;document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(url);};
+  const importerJSON=e=>{const f=e.target.files[0];if(!f)return;const lr=new FileReader();lr.onload=ev=>{try{const r=JSON.parse(ev.target.result);if(!r.annees){alert("Fichier invalide.");return;}if(!confirm("Remplacer toutes les données actuelles ?"))return;setDonnees(r);alert("Restauré ✅");}catch(err){alert("Erreur: "+err.message);}};lr.readAsText(f,"UTF-8");e.target.value="";};
+  const recharger=async()=>{setSyncMsg("🔄 Rechargement…");try{const r=await storageAPI.get(STORAGE_KEY);if(r?.value){setDonnees(JSON.parse(r.value));setSyncMsg("✅ Rechargé "+new Date().toLocaleTimeString("fr-FR"));}}catch{setSyncMsg("⚠️ Erreur");}};
+
+  const h=React.createElement;
+  const Btn=(v,txt,onClick,extra)=>h("button",{style:{...S.btn(v),...(extra||{})},onClick},txt);
+  const Th=txt=>h("th",{style:S.th},txt);
+  const Td=(content,extra)=>h("td",{style:{...S.td,...(extra||{})}},content);
+  const BtnP=(e)=>PROFESSEURS.map(p=>h("button",{key:p.id,style:S.btnProf(p,e.professeurId===p.id),onClick:()=>setProf(e.id,p.id)},p.civilite+" "+p.nom));
+
+  const renderEleves=()=>{
+    const rech=recherche.toLowerCase();
+    const liste=elevesAn().filter(e=>(e.nom+" "+e.prenom+" "+e.classe).toLowerCase().includes(rech)).sort((a,b)=>a.nom.localeCompare(b.nom));
+    return h("div",null,
+      h("div",{style:S.carte},
+        h("h2",{style:S.carteH2},"Importer une liste d'élèves (CSV)"),
+        h("p",{style:{fontSize:".86em",color:"#555",marginTop:0}},"Colonnes : ",h("strong",null,"nom, prénom, classe")," et optionnellement ",h("strong",null,"date de naissance")," (JJ/MM/AAAA). Séparateur virgule ou point-virgule."),
+        h("input",{type:"file",accept:".csv",onChange:handleCsv}),
+        apercuCsv.length>0&&h("div",null,
+          h("p",{style:{fontSize:".86em",marginTop:"9px"}},"Vérifiez les "+apercuCsv.length+" élèves avant de valider :"),
+          h("div",{style:{overflowX:"auto"}},h("table",{style:S.table},
+            h("thead",null,h("tr",null,["Nom","Prénom","Classe","Date naiss.",""].map(x=>h("th",{key:x,style:S.th},x)))),
+            h("tbody",null,apercuCsv.map((e,i)=>h("tr",{key:i},
+              ["nom","prenom","classe","dn"].map(k=>h("td",{key:k,style:S.td},h("input",{style:{...S.input,width:"90px"},value:e[k],placeholder:k==="dn"?"JJ/MM/AAAA":"",onChange:ev=>{const c=[...apercuCsv];c[i]={...c[i],[k]:ev.target.value};setApercuCsv(c);}}))),
+              h("td",{style:S.td},Btn("danger","✕",()=>setApercuCsv(apercuCsv.filter((_,j)=>j!==i))))))))),
+          h("div",{style:S.row},Btn("succes","✅ Valider l'import",validerCsv),Btn("secondaire","Annuler",()=>setApercuCsv([]))))
+      ),
+      h("div",{style:S.carte},
+        h("h2",{style:S.carteH2},"Liste des élèves — "+donnees.anneeCourante),
+        h("div",{style:S.row},
+          h("input",{style:S.input,placeholder:"Rechercher…",value:recherche,onChange:e=>setRecherche(e.target.value)}),
+          Btn("secondaire","+ Ajouter manuellement",ajouterEleve)
+        ),
+        !liste.length?h("p",{style:S.vide},"Aucun élève. Importez un CSV ou ajoutez manuellement."):
+        h("div",{style:{overflowX:"auto"}},h("table",{style:S.table},
+          h("thead",null,h("tr",null,["Nom","Prénom","Classe","Date naiss.","Statut","Prof. validant",""].map(Th))),
+          h("tbody",null,liste.map(e=>{const pr=profParId(e.professeurId);return h("tr",{key:e.id},
+            Td(h("strong",null,e.nom)),Td(e.prenom),Td(e.classe),Td(e.dateNaissance||"—"),
+            Td(e.valideDirect?h("span",{style:S.badge(VERT)},"Validé direct"):h("span",{style:S.badge("#95a5a6")},"En cycle")),
+            Td(pr?h("span",{style:S.badge(pr.coul)},pr.civilite+" "+pr.nom):"—"),
+            Td(Btn("danger","Supprimer",()=>supprimerEleve(e.id)))
+          );})
+        )))
+      )
+    );
+  };
+
+  const renderTests=()=>{
+    const cycle=enCycle();
+    const valides=elevesAn().filter(e=>e.valideDirect).sort((a,b)=>a.nom.localeCompare(b.nom));
+    return h("div",null,
+      h("div",{style:S.carte},
+        h("h2",{style:S.carteH2},"Test « Savoir Nager » – Validation directe"),
+        h("p",{style:{fontSize:".86em",color:"#555",marginTop:0}},"Cochez « Validé » puis cliquez sur le nom du professeur. Ce nom figurera sur l'attestation officielle."),
+        h("div",{style:{...S.row,background:"#f0f0f0",padding:"7px",borderRadius:"6px",marginBottom:"9px"}},
+          h("strong",{style:{fontSize:".83em"}},"Légende : "),
+          PROFESSEURS.map(p=>h("span",{key:p.id,style:{...S.btnProf(p,true),pointerEvents:"none"}},p.civilite+" "+p.nom+" "+p.prenom))
+        ),
+        !elevesAn().length?h("p",{style:S.vide},"Aucun élève importé."):
+        !cycle.length?h("p",{style:S.vide},"Tous les élèves ont déjà validé directement."):
+        h("div",{style:{overflowX:"auto"}},h("table",{style:S.table},
+          h("thead",null,h("tr",null,["Nom","Prénom","Classe","Date naiss.","Validé ?","Professeur validant"].map(Th))),
+          h("tbody",null,cycle.map(e=>h("tr",{key:e.id},
+            Td(h("strong",null,e.nom)),Td(e.prenom),Td(e.classe),Td(e.dateNaissance||"—"),
+            Td(h("input",{type:"checkbox",onChange:ev=>toggleValideDirect(e.id,ev.target.checked)}),{textAlign:"center"}),
+            Td(h("div",null,...BtnP(e)))
+          )))
+        ))
+      ),
+      h("div",{style:S.carte},
+        h("h2",{style:S.carteH2},"Élèves validés directement (historique)"),
+        !valides.length?h("p",{style:S.vide},"Aucun élève validé directement pour le moment."):
+        h("div",{style:{overflowX:"auto"}},h("table",{style:S.table},
+          h("thead",null,h("tr",null,["Nom","Prénom","Classe","Date naiss.","Professeur",""].map(Th))),
+          h("tbody",null,valides.map(e=>h("tr",{key:e.id},
+            Td(h("strong",null,e.nom)),Td(e.prenom),Td(e.classe),Td(e.dateNaissance||"—"),
+            Td(h("div",null,...BtnP(e))),
+            Td(Btn("secondaire","Annuler validation",()=>toggleValideDirect(e.id,false)))
+          )))
+        ))
+      )
+    );
+  };
+
+  const renderAppels=()=>{
+    const cycle=enCycle();
+    const seances=[...seancesAn()].sort((a,b)=>a.date.localeCompare(b.date));
+    return h("div",null,
+      h("div",{style:S.carte},
+        h("h2",{style:S.carteH2},"Faire l'appel"),
+        h("div",{style:S.row},
+          h("label",{style:{fontSize:".88em"}},"Date de la séance : ",h("input",{type:"date",style:{...S.input,marginLeft:"7px"},value:dateSeance,onChange:e=>setDateSeance(e.target.value),onFocus:e=>{if(!e.target.value)setDateSeance(new Date().toISOString().slice(0,10));}})),
+          Btn("primaire","Créer / Ouvrir cette séance",creerSeance)
+        ),
+        seanceOuverte?h("div",null,
+          h("h3",{style:{fontSize:".92em",color:BLEU,margin:"10px 0 7px"}},"Séance du "+formatDateFr(seanceOuverte.date)),
+          !cycle.length?h("p",{style:S.vide},"Aucun élève à appeler."):
+          h("div",{style:{overflowX:"auto"}},h("table",{style:S.table},
+            h("thead",null,h("tr",null,["Nom","Prénom","Classe","Présent"].map(Th))),
+            h("tbody",null,cycle.map(e=>{const present=seanceOuverte.presences[e.id]!==undefined?seanceOuverte.presences[e.id]:true;return h("tr",{key:e.id},
+              Td(h("strong",null,e.nom)),Td(e.prenom),Td(e.classe),
+              Td(h("input",{type:"checkbox",checked:present,onChange:ev=>marquerPresence(seanceOuverte.id,e.id,ev.target.checked)}),{textAlign:"center"})
+            );}))
+          )),
+          h("div",{style:S.row},Btn("danger","Supprimer cette séance",()=>supprimerSeance(seanceOuverte.id)))
+        ):h("p",{style:S.vide},"Sélectionnez une date puis cliquez sur « Créer / Ouvrir ».")
+      ),
+      h("div",{style:S.carte},
+        h("h2",{style:S.carteH2},"Séances enregistrées"),
+        !seances.length?h("p",{style:S.vide},"Aucune séance enregistrée."):
+        h("table",{style:S.table},
+          h("thead",null,h("tr",null,["Date","Présents","Absents",""].map(Th))),
+          h("tbody",null,seances.map(s=>{const pr=cycle.filter(e=>(s.presences[e.id]!==undefined?s.presences[e.id]:true)).length;return h("tr",{key:s.id},
+            Td(formatDateFr(s.date)),Td(pr),Td(cycle.length-pr),
+            Td(Btn("secondaire","Ouvrir",()=>{setDateSeance(s.date);setSeanceId(s.id);}))
+          );}))
+        )
+      ),
+      h("div",{style:S.carte},
+        h("h2",{style:S.carteH2},"Récapitulatif des absences"),
+        !cycle.length||!seancesAn().length?h("p",{style:S.vide},"Pas encore de données suffisantes."):
+        h("table",{style:S.table},
+          h("thead",null,h("tr",null,["Nom","Prénom","Classe","Absences"].map(Th))),
+          h("tbody",null,cycle.map(e=>h("tr",{key:e.id},Td(h("strong",null,e.nom)),Td(e.prenom),Td(e.classe),Td(nbAbsences(e.id)))))
+        )
+      )
+    );
+  };
+
+  const renderDiplomes=()=>{
+    const liste=elevesAn().sort((a,b)=>a.nom.localeCompare(b.nom));
+    const eligibles=liste.filter(e=>e.diplomes.includes("Savoir Nager"));
+    const dateStr=dateAtt?formatDateFr(dateAtt):"";
+    const DIPS=["Savoir Nager","Pass nautique avec brassière de sécurité","Pass nautique sans brassière de sécurité"];
+    return h("div",{style:S.carte},
+      h("h2",{style:S.carteH2},"Attribution des diplômes & génération des attestations"),
+      h("div",{style:S.info},"💡 L'attestation ",h("strong",null,"Savoir Nager")," sera générée au format officiel ministériel dans une nouvelle fenêtre, prête à imprimer ou exporter en PDF."),
+      h("div",{style:S.row},
+        h("label",{style:{fontSize:".88em"}},h("strong",null,"Date des attestations : "),h("input",{type:"date",style:{...S.input,marginLeft:"7px"},value:dateAtt,onChange:e=>setDateAtt(e.target.value)})),
+        Btn("succes",`🖨️ Générer toutes les attestations SN (${eligibles.length})`,()=>{if(!eligibles.length){alert("Aucun élève n'a le diplôme « Savoir Nager » coché.");return;}imprimerAttestations(eligibles,dateStr,donnees.anneeCourante);})
+      ),
+      !liste.length?h("p",{style:S.vide},"Aucun élève pour cette année."):
+      h("div",{style:{overflowX:"auto"}},h("table",{style:S.table},
+        h("thead",null,h("tr",null,["Nom","Prénom","Classe","Date naiss.","Savoir Nager","Pass avec brassière","Pass sans brassière","Attestation SN"].map(Th))),
+        h("tbody",null,liste.map(e=>{
+          const pr=profParId(e.professeurId);const hasSN=e.diplomes.includes("Savoir Nager");
+          return h("tr",{key:e.id},
+            Td(h("strong",null,e.nom)),Td(e.prenom),Td(e.classe),Td(e.dateNaissance||"—"),
+            ...DIPS.map(n=>Td(h("input",{key:n,type:"checkbox",checked:e.diplomes.includes(n),onChange:ev=>toggleDiplome(e.id,n,ev.target.checked)}),{textAlign:"center"})),
+            Td(hasSN?h("div",null,pr&&h("div",{style:{marginBottom:"4px"}},h("span",{style:S.badge(pr.coul)},pr.civilite+" "+pr.nom)),Btn("primaire","📄 Générer",()=>imprimerAttestations([e],dateStr,donnees.anneeCourante))):h("em",{style:{fontSize:".78em",color:"#bbb"}},"Cocher SN d'abord"))
+          );
+        }))
+      ))
+    );
+  };
+
+  const renderStats=()=>{
+    const eleves=elevesAn();const seances=seancesAn();const cycle=enCycle();
+    const nbVD=eleves.filter(e=>e.valideDirect).length;
+    const nbSN=eleves.filter(e=>e.diplomes.includes("Savoir Nager")).length;
+    const nbDip=eleves.filter(e=>e.diplomes.length>0).length;
+    const Bl=(n,l)=>h("div",{style:{background:"#e8f4f9",borderRadius:"8px",padding:"12px",textAlign:"center"}},h("div",{style:{fontSize:"1.6em",fontWeight:"bold",color:BLEU}},n),h("div",{style:{fontSize:".8em",color:"#555",marginTop:"2px"}},l));
+    return h("div",{style:S.carte},
+      h("h2",{style:S.carteH2},"Tableau de bord récapitulatif"),
+      h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:"9px",marginBottom:"13px"}},
+        Bl(eleves.length,"Élèves total"),Bl(nbVD,"Validés directement"),Bl(eleves.length-nbVD,"En cycle"),Bl(seances.length,"Séances"),Bl(nbSN,"Attestations SN"),Bl(nbDip,"Diplômés")
+      ),
+      !eleves.length?h("p",{style:S.vide},"Aucune donnée."):
+      h("div",{style:{overflowX:"auto"}},h("table",{style:S.table},
+        h("thead",null,h("tr",null,["Nom","Prénom","Classe","Statut","Prof. validant","Absences","Diplômes"].map(Th))),
+        h("tbody",null,[...eleves].sort((a,b)=>a.nom.localeCompare(b.nom)).map(e=>{
+          const pr=profParId(e.professeurId);let abs=0;if(!e.valideDirect)seances.forEach(s=>{if(s.presences[e.id]===false)abs++;});
+          return h("tr",{key:e.id},
+            Td(h("strong",null,e.nom)),Td(e.prenom),Td(e.classe),
+            Td(e.valideDirect?h("span",{style:S.badge(VERT)},"Validé direct"):h("span",{style:S.badge("#95a5a6")},"En cycle")),
+            Td(pr?h("span",{style:S.badge(pr.coul)},pr.civilite+" "+pr.nom):"—"),
+            Td(e.valideDirect?"—":abs),
+            Td(e.diplomes.length?h("div",null,...e.diplomes.map(d=>h("span",{key:d,style:{...S.badge(BLEU),fontSize:".72em",display:"inline-block",marginBottom:"2px"}},d))):"—")
+          );
+        }))
+      ))
+    );
+  };
+
+  const renderSauvegarde=()=>h("div",null,
+    h("div",{style:S.carte},
+      h("h2",{style:S.carteH2},modeStockage==="cloud"?"Synchronisation multi-appareils":"Stockage sur cet appareil"),
+      h("div",{style:S.info},modeStockage==="cloud"
+        ?h(React.Fragment,null,h("strong",null,"☁️ Données partagées automatiquement.")," Toute modification est sauvegardée instantanément et visible par tous les utilisateurs sur n'importe quel appareil. Cliquez sur ",h("strong",null,"Recharger")," pour récupérer les dernières modifications d'un autre appareil.")
+        :h(React.Fragment,null,h("strong",null,"📱 Données enregistrées localement sur ce téléphone.")," Elles restent disponibles hors connexion, mais ne sont pas partagées avec d'autres appareils. Utilisez ",h("strong",null,"Exporter en JSON")," régulièrement pour faire une sauvegarde, et ",h("strong",null,"Importer un JSON")," pour transférer les données vers un autre appareil.")
+      ),
+      h("div",{style:S.row},
+        Btn("primaire","🔄 Recharger les données",recharger),
+        Btn("succes","💾 Exporter en JSON (archive)",exporterJSON),
+        h("label",{style:{...S.btn("secondaire"),cursor:"pointer"}},"📂 Importer un JSON",h("input",{type:"file",accept:".json",onChange:importerJSON,style:{display:"none"}}))
+      ),
+      h("div",{style:{...S.info,marginTop:"9px"}},syncMsg||"En attente de modifications…")
+    ),
+    h("div",{style:S.carte},
+      h("h2",{style:S.carteH2},"Gestion des années scolaires"),
+      h("div",{style:S.row},
+        h("strong",{style:{fontSize:".88em"}},"Année courante :"),
+        h("select",{style:S.input,value:donnees.anneeCourante,onChange:e=>changerAnnee(e.target.value)},
+          Object.keys(donnees.annees).sort().reverse().map(k=>h("option",{key:k,value:k},k))),
+        Btn("secondaire","+ Nouvelle année",nouvelleAnnee),
+        Btn("danger",`🗑️ Supprimer « ${donnees.anneeCourante} »`,supprimerAnnee)
+      )
+    )
+  );
+
+  return h("div",{style:{fontFamily:"'Segoe UI',Arial,sans-serif",minHeight:"100vh",background:"#f5f7fa",color:"#222"}},
+    h("header",{style:S.header},
+      h("h1",{style:{fontSize:"1.15em",margin:0}},"🏊 Gestion du cycle Natation – EPS"),
+      h("div",{style:{display:"flex",alignItems:"center",gap:"7px",flexWrap:"wrap"}},
+        h("span",{style:{fontSize:".82em"}},"Année :"),
+        h("select",{style:S.input,value:donnees.anneeCourante,onChange:e=>changerAnnee(e.target.value)},
+          Object.keys(donnees.annees).sort().reverse().map(k=>h("option",{key:k,value:k},k))),
+        Btn("secondaire","+ Année",nouvelleAnnee),
+        h("span",{style:{fontSize:".76em",opacity:.9}},syncMsg)
+      )
+    ),
+    h("nav",{style:S.nav},ONGLETS.map(o=>h("button",{key:o.id,style:S.navBtn(onglet===o.id),onClick:()=>setOnglet(o.id)},o.label))),
+    h("main",{style:S.main},
+      onglet==="eleves"&&renderEleves(),
+      onglet==="tests"&&renderTests(),
+      onglet==="appels"&&renderAppels(),
+      onglet==="diplomes"&&renderDiplomes(),
+      onglet==="stats"&&renderStats(),
+      onglet==="sauvegarde"&&renderSauvegarde()
+    ),
+    h("footer",{style:{textAlign:"center",color:"#aaa",fontSize:".76em",padding:"14px"}},modeStockage==="cloud"?"Données partagées entre tous les appareils • Aucun envoi vers un serveur externe":"Données stockées localement sur cet appareil • Aucun envoi vers un serveur externe")
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+</script>
+</body>
+</html>
